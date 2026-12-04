@@ -125,7 +125,7 @@ for pat in "VoiceEngine" "VisionEngine" "AiPluginEngine" "HnCamera2" "HnAOD" "Ho
            "HnVideoEditor" "HnVideoYouku" "HnMusicCloudmusic" "MicrosoftYourPhoneCompanion" \
            "GameCenter" "QuickGame" "HonorChoice" "HonorWallet" "HnDetectRepair" "HnPCAssistant" \
            "MagicVoice" "SmartIot" "QuickAppEngine" "HnHealthApp" "AndroidAutoStub" "ScreenReader" \
-           "DTSSoundEffect" "Hn_LivePaper"; do
+           "DTSSoundEffect" "Hn_LivePaper" "HiView" "HiViewPush" "HiViewTunnel"; do
   find "$SYS_DIR/app" "$SYS_DIR/priv-app" \
        "$PRODH_DIR/app" "$PRODH_DIR/region_comm/china/app" "$PRODH_DIR/region_comm/china/priv-app" \
        "$PREAS_DIR/app" "$PREAS_DIR/priv-app" \
@@ -321,7 +321,7 @@ for gp in sys_genfs_targets:
         gp.write_text("\n".join(out) + "\n", encoding="utf-8")
         print(f"  [GENFSCON-DEDUP] Commented {g_dedup} colliding genfscon rules in {gp.name}")
 
-# Append Enforcing rules for PCHM30 fingerprint bridge
+# Append Enforcing rules for PCHM30 fingerprint bridge, Developer Options logpersistd, and HnNearby UUID
 se_map = sysext_dir / "etc/selinux/mapping/30.0.cil"
 if se_map.is_file():
     extra_rules = """
@@ -331,6 +331,14 @@ if se_map.is_file():
 (allow hal_fingerprint_oppo hal_fingerprint_default (binder (call transfer)))
 (allow hal_fingerprint_default hal_fingerprint_oppo (fd (use)))
 (allow hal_fingerprint_oppo hal_fingerprint_default (fd (use)))
+; [PCHM30-DEVOPTS-LOGPERSISTD] Allow Settings (system_app) to read/set logpersistd_logging_prop when ro.debuggable=1
+(allow system_app logpersistd_logging_prop (file (read getattr map open)))
+(allow system_app logpersistd_logging_prop (property_service (set)))
+; [PCHM30-NEARBY-UUID] Allow HnNearby (platform_app / platform_app_36) to read/set nearby_uuid_prop
+(allow platform_app nearby_uuid_prop (file (read getattr map open)))
+(allow platform_app nearby_uuid_prop (property_service (set)))
+(allow platform_app_36 nearby_uuid_prop (file (read getattr map open)))
+(allow platform_app_36 nearby_uuid_prop (property_service (set)))
 """
     cur = se_map.read_text(encoding="utf-8", errors="replace")
     if "PCHM30-ENFORCING-FP-BRIDGE" not in cur:
@@ -619,6 +627,114 @@ rm -f "$SYS_DIR/framework/oat/arm64/services.art"* \
       "$SYS_DIR/framework/services.jar.fsv_meta" \
       "$SYS_DIR/framework/services.jar.prof"*
 
+# 4.8b Patch /system/framework/services-magic.jar:
+#  1) HwFingerprintService.getFingerprintHardwareType() -> return 1 (LOCATION_BACK rear capacitive FP, zero UDFPS!)
+#     Prevents UdfFingerprintController from calling setFingerprintComponentDamaged(true) and blocking lockscreen fingerprint unlock!
+#  2) KernelInterface.printPsi() / GkiKernelInterface.printPsi() -> return-void
+#     Eliminates 10x/sec FileNotFoundException(/dev/memcg/memory.psi_health_info) spam in system_server on Linux 4.14!
+echo "=== Patching /system/framework/services-magic.jar (rear capacitive FP + silence Linux 4.14 HyperHold PSI loop) ==="
+python3 - "$SYS_DIR/framework/services-magic.jar" <<'PY'
+import hashlib, struct, sys, zipfile, zlib
+from pathlib import Path
+
+jar_path = Path(sys.argv[1])
+def uleb(buf, pos):
+    res, shift = 0, 0
+    while True:
+        b = buf[pos]; pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80): return res, pos
+        shift += 7
+
+def fix_dex_hashes(buf: bytearray) -> int:
+    sha = hashlib.sha1(buf[32:]).digest()
+    buf[12:32] = sha
+    adler = zlib.adler32(buf[12:]) & 0xFFFFFFFF
+    struct.pack_into("<I", buf, 8, adler)
+    return adler
+
+fp_patched = 0
+psi_patched = 0
+new_entries = []
+with zipfile.ZipFile(jar_path, "r") as zin:
+    for info in zin.infolist():
+        data = zin.read(info.filename)
+        if info.filename.endswith(".dex") and (b"getFingerprintHardwareType" in data or b"KernelInterface" in data):
+            buf = bytearray(data)
+            str_sz, str_off = struct.unpack_from("<II", buf, 56)
+            typ_sz, typ_off = struct.unpack_from("<II", buf, 64)
+            mth_sz, mth_off = struct.unpack_from("<II", buf, 88)
+            cls_sz, cls_off = struct.unpack_from("<II", buf, 96)
+            def get_str(i):
+                o = struct.unpack_from("<I", buf, str_off + i * 4)[0]
+                _, p = uleb(buf, o)
+                return bytes(buf[p:buf.find(b"\x00", p)]).decode("utf-8", "replace")
+            def get_type(i): return get_str(struct.unpack_from("<I", buf, typ_off + i * 4)[0])
+            def get_method_name(i):
+                _, _, ni = struct.unpack_from("<HHI", buf, mth_off + i * 8)
+                return get_str(ni)
+            changed = False
+            for i in range(cls_sz):
+                cidx, _, _, _, _, _, cdoff, _ = struct.unpack_from("<IIIIIIII", buf, cls_off + i * 32)
+                if not cdoff: continue
+                cname = get_type(cidx)
+                if cname not in (
+                    "Lcom/hihonor/server/fingerprint/HwFingerprintService;",
+                    "Lcom/hihonor/server/rme/hyperhold/KernelInterface;",
+                    "Lcom/hihonor/server/rme/hyperhold/GkiKernelInterface;",
+                ):
+                    continue
+                off = cdoff
+                sf, off = uleb(buf, off); if_, off = uleb(buf, off); dm, off = uleb(buf, off); vm, off = uleb(buf, off)
+                for _ in range(sf + if_): _, off = uleb(buf, off); _, off = uleb(buf, off)
+                for cnt in (dm, vm):
+                    mid = 0
+                    for _ in range(cnt):
+                        d, off = uleb(buf, off); mid += d
+                        _, off = uleb(buf, off); co, off = uleb(buf, off)
+                        if not co: continue
+                        mname = get_method_name(mid)
+                        regs, ins, outs, tries, _, icnt = struct.unpack_from("<HHHHII", buf, co)
+                        if cname == "Lcom/hihonor/server/fingerprint/HwFingerprintService;" and mname == "getFingerprintHardwareType":
+                            if regs >= 1 and tries == 0 and icnt >= 2:
+                                # const/4 v0, #1 (LOCATION_BACK capacitive, UDFPS=0) ; return v0
+                                struct.pack_into("<HH", buf, co + 16, 0x1012, 0x000f)
+                                for k in range(2, icnt):
+                                    struct.pack_into("<H", buf, co + 16 + k * 2, 0x0000)
+                                fp_patched += 1
+                                changed = True
+                        elif mname == "printPsi" and tries == 0 and icnt >= 1:
+                            # return-void
+                            struct.pack_into("<H", buf, co + 16, 0x000e)
+                            for k in range(1, icnt):
+                                struct.pack_into("<H", buf, co + 16 + k * 2, 0x0000)
+                            psi_patched += 1
+                            changed = True
+            if changed:
+                adler = fix_dex_hashes(buf)
+                print(f"  [PASS] Patched services-magic.jar:{info.filename} (fp={fp_patched}, psi={psi_patched}, adler32=0x{adler:08x})")
+                data = bytes(buf)
+        new_entries.append((info, data))
+
+assert fp_patched == 1, f"[FATAL] Expected 1 HwFingerprintService.getFingerprintHardwareType patch, got {fp_patched}"
+assert psi_patched >= 1, f"[FATAL] Expected >= 1 HyperHold printPsi patch, got {psi_patched}"
+tmp_jar = jar_path.with_suffix(".jar.tmp")
+with zipfile.ZipFile(tmp_jar, "w") as zout:
+    for info, data in new_entries:
+        zi = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_STORED if info.filename.endswith(".dex") else info.compress_type
+        zi.external_attr = info.external_attr
+        zout.writestr(zi, data)
+tmp_jar.replace(jar_path)
+print(f"  [PASS] Rebuilt services-magic.jar cleanly (rear FP={fp_patched}, HyperHold PSI silenced={psi_patched})")
+PY
+chmod 0644 "$SYS_DIR/framework/services-magic.jar"
+rm -f "$SYS_DIR/framework/oat/arm64/services-magic.art"* \
+      "$SYS_DIR/framework/oat/arm64/services-magic.odex"* \
+      "$SYS_DIR/framework/oat/arm64/services-magic.vdex"* \
+      "$SYS_DIR/framework/services-magic.jar.fsv_meta" \
+      "$SYS_DIR/framework/services-magic.jar.prof"*
+
 echo "===== 5. MERGING SAFE HONOR LOCAL.PROP & PCHM30 ANDROID 17 PROPERTIES ====="
 python3 - "$WORK/merged" "$SYS_DIR" "$PROD_DIR" "$PRODH_DIR" "$VER_DIR" "$PREAS_DIR" <<'PY'
 import sys
@@ -662,6 +778,14 @@ deny_prefixes = (
     "ro.config.cpu_info_display",
     "ro.config.marketing_name",
     "ro.build.version.magic",
+    "msc.config.fp_type",
+    "ro.config.app_big_icon_size",
+    "ro.launcher.icon_size_narrow",
+    "ro.config.default_screensize",
+    "ro.config.curved_screen",
+    "msc.config.new_screen_aspect",
+    "persist.sys.hyperhold.",
+    "msc.hiview.",
 )
 
 merged_honor = {}
@@ -718,9 +842,19 @@ honor_local_overrides = {
     "ro.sf.lcd_density": "280",
     "ro.sf.real_lcd_density": "280",
     "msc.aod.aod_support_feature": "0",
+    "msc.config.fp_type": "1,1,0,0",
     "msc.display.fp_auth_rate": "60,1,60,1",
     "msc.swing.face_detect_show_aod_enabled": "0",
     "msc.wifi.support_dualwifi": "false",
+    "msc.hiview.goldeneye.memleakcheck": "false",
+    "msc.hiview.goldeneye.memleakrecover": "false",
+    "persist.sys.hyperhold.swapout.enable.cfg": "false",
+    "persist.sys.hyperhold.swapout.enable": "0",
+    "ro.config.app_big_icon_size": "104",
+    "ro.launcher.icon_size_narrow": "96",
+    "ro.config.default_screensize": "720,1600",
+    "ro.config.curved_screen": "0",
+    "msc.config.new_screen_aspect": "1600:1520:720",
     "ro.config.cpu_info_display": "高通骁龙 665 (SM6125)",
     "ro.config.marketing_name": "OPPO A11x (MagicOS 11)",
 }
@@ -774,6 +908,20 @@ sys_overrides = {
     "ro.product.CustCVersion": "C00",
     "ro.build.version.magic": "MagicOS_11.0.0",
     "msc.config.magic.version": "11.0",
+    "msc.config.fp_type": "1,1,0,0",
+    "persist.sys.fingerprint.hardwareType": "0",
+    "ro.config.app_big_icon_size": "104",
+    "ro.launcher.icon_size_narrow": "96",
+    "ro.config.default_screensize": "720,1600",
+    "ro.config.curved_screen": "0",
+    "msc.config.new_screen_aspect": "1600:1520:720",
+    "persist.sys.hyperhold.swapout.enable.cfg": "false",
+    "persist.sys.hyperhold.swapout.enable": "0",
+    "msc.hiview.goldeneye.memleakcheck": "false",
+    "msc.hiview.goldeneye.memleakrecover": "false",
+    "ro.sf.blurs_are_expensive": "1",
+    "debug.sf.latch_unsignaled": "1",
+    "debug.sf.disable_backpressure": "1",
     "ro.config.cpu_info_display": "高通骁龙 665 (SM6125)",
     "ro.config.marketing_name": "OPPO A11x (MagicOS 11)",
     "msc.aod.aod_support_feature": "0",
