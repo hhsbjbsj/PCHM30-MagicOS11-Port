@@ -659,6 +659,9 @@ deny_prefixes = (
     "msc.telephony.support_nr_",
     "msc.protocol.lte_qoe_switch_nr",
     "ro.surface_flinger.",
+    "ro.config.cpu_info_display",
+    "ro.config.marketing_name",
+    "ro.build.version.magic",
 )
 
 merged_honor = {}
@@ -713,7 +716,6 @@ strip_global = (
 # Patch Honor local.prop files directly so cust_parse loads PCHM30 280 DPI / 60Hz LCD / identity BEFORE system build.prop!
 honor_local_overrides = {
     "ro.sf.lcd_density": "280",
-    "ro.sf.real_lcd_density": "280",
     "ro.sf.real_lcd_density": "280",
     "msc.aod.aod_support_feature": "0",
     "msc.display.fp_auth_rate": "60,1,60,1",
@@ -770,8 +772,10 @@ sys_overrides = {
     "ro.hw.vendor": "all",
     "ro.hw.country": "cn",
     "ro.product.CustCVersion": "C00",
-    "ro.build.version.magic": "11.0.0",
+    "ro.build.version.magic": "MagicOS_11.0.0",
     "msc.config.magic.version": "11.0",
+    "ro.config.cpu_info_display": "高通骁龙 665 (SM6125)",
+    "ro.config.marketing_name": "OPPO A11x (MagicOS 11)",
     "msc.aod.aod_support_feature": "0",
     "msc.display.fp_auth_rate": "60,1,60,1",
     "msc.swing.face_detect_show_aod_enabled": "0",
