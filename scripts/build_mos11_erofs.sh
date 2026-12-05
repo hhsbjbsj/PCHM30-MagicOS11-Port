@@ -125,12 +125,82 @@ for pat in "VoiceEngine" "VisionEngine" "AiPluginEngine" "HnCamera2" "HnAOD" "Ho
            "HnVideoEditor" "HnVideoYouku" "HnMusicCloudmusic" "MicrosoftYourPhoneCompanion" \
            "GameCenter" "QuickGame" "HonorChoice" "HonorWallet" "HnDetectRepair" "HnPCAssistant" \
            "MagicVoice" "SmartIot" "QuickAppEngine" "HnHealthApp" "AndroidAutoStub" "ScreenReader" \
-           "DTSSoundEffect" "Hn_LivePaper" "HiView" "HiViewPush" "HiViewTunnel"; do
+           "DTSSoundEffect" "Hn_LivePaper" "HiView" "HiViewPush" "HiViewTunnel" \
+           "HnNearby" "iConnect" "Synergy" "HnDMSDP" "HnSecurityServer" "HihonorAwareness"; do
   find "$SYS_DIR/app" "$SYS_DIR/priv-app" \
+       "$SYSEXT_DIR/app" "$SYSEXT_DIR/priv-app" \
        "$PRODH_DIR/app" "$PRODH_DIR/region_comm/china/app" "$PRODH_DIR/region_comm/china/priv-app" \
        "$PREAS_DIR/app" "$PREAS_DIR/priv-app" \
        -maxdepth 2 -type d -iname "$pat" -print -exec rm -rf {} + 2>/dev/null || true
 done
+
+# Provide MagicOS 11 default theme (/system/themes/Default(magazine).hwt, Default.hwt, Brightness.hwt, default_icons)
+# with native G2 squircle icon_mask.png for all 3rd-party apps + native MagicOS 11 Camera icon for GrapheneCamera!
+echo "=== Building default MagicOS 11 icon theme pack (/system/themes/default_icons & Default(magazine).hwt) ==="
+python3 - "$SYS_DIR" "$PRODH_DIR" <<'PY'
+import sys, zipfile
+from pathlib import Path
+
+sys_dir, prodh_dir = map(Path, sys.argv[1:3])
+themes_src = prodh_dir / "region_comm/china/themes"
+seek_hwt = themes_src / "SeekLight.hwt"
+halo_hwt = themes_src / "Halo.hwt"
+assert seek_hwt.is_file(), f"Missing {seek_hwt}"
+
+# Extract icons zip from SeekLight.hwt and inject native MagicOS 11 Camera icon for app.grapheneos.camera
+with zipfile.ZipFile(seek_hwt, "r") as zf:
+    raw_icons = zf.read("icons")
+
+halo_cam_png = None
+if halo_hwt.is_file():
+    with zipfile.ZipFile(halo_hwt, "r") as zf:
+        if "icons" in zf.namelist():
+            import io
+            with zipfile.ZipFile(io.BytesIO(zf.read("icons")), "r") as iz:
+                if "com.hihonor.camera.png" in iz.namelist():
+                    halo_cam_png = iz.read("com.hihonor.camera.png")
+
+import io
+out_icons_buf = io.BytesIO()
+cam_bg = cam_fg = None
+with zipfile.ZipFile(io.BytesIO(raw_icons), "r") as zin, zipfile.ZipFile(out_icons_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+    existing = set(zin.namelist())
+    for info in zin.infolist():
+        data = zin.read(info.filename)
+        if info.filename == "com.hihonor.camera/background.png":
+            cam_bg = data
+        elif info.filename == "com.hihonor.camera/foreground.png":
+            cam_fg = data
+        zout.writestr(info, data)
+    if cam_bg and cam_fg and "app.grapheneos.camera/background.png" not in existing:
+        zout.writestr("app.grapheneos.camera/background.png", cam_bg)
+        zout.writestr("app.grapheneos.camera/foreground.png", cam_fg)
+    if halo_cam_png and "app.grapheneos.camera.png" not in existing:
+        zout.writestr("app.grapheneos.camera.png", halo_cam_png)
+
+enhanced_icons = out_icons_buf.getvalue()
+# Update SeekLight.hwt with enhanced icons zip (STORED inside HWT)
+tmp_hwt = seek_hwt.with_suffix(".hwt.tmp")
+with zipfile.ZipFile(seek_hwt, "r") as zin, zipfile.ZipFile(tmp_hwt, "w") as zout:
+    for info in zin.infolist():
+        if info.filename == "icons":
+            zi = zipfile.ZipInfo("icons", date_time=(2026, 10, 9, 10, 0, 0))
+            zi.compress_type = zipfile.ZIP_STORED
+            zout.writestr(zi, enhanced_icons)
+        else:
+            zout.writestr(info, zin.read(info.filename))
+tmp_hwt.replace(seek_hwt)
+
+sys_themes = sys_dir / "themes"
+sys_themes.mkdir(parents=True, exist_ok=True)
+(sys_themes / "default_icons").write_bytes(enhanced_icons)
+print(f"  [PASS] Installed /system/themes/default_icons ({len(enhanced_icons)} B, cam_layer={bool(cam_bg and cam_fg)}, cam_png={bool(halo_cam_png)})")
+PY
+chmod 0755 "$SYS_DIR/themes"
+chmod 0644 "$SYS_DIR/themes/default_icons" "$PRODH_DIR/region_comm/china/themes/SeekLight.hwt"
+ln -sfn /product_h/region_comm/china/themes/SeekLight.hwt "$SYS_DIR/themes/Default(magazine).hwt"
+ln -sfn /product_h/region_comm/china/themes/SeekLight.hwt "$SYS_DIR/themes/Default.hwt"
+ln -sfn /product_h/region_comm/china/themes/SeekLight.hwt "$SYS_DIR/themes/Brightness.hwt"
 
 # Trim huge optional extra theme packs in /product_h/region_comm/china/themes if > 300 MiB (keep default MagicOS 11 themes!)
 if [ -d "$PRODH_DIR/region_comm/china/themes" ]; then
@@ -537,6 +607,24 @@ print(f"  [PASS] Patched /system/bin/netd @ 0x{off:x}: 0x140 -> 0x40 (fixes Wi-F
 PY
 chmod 0755 "$SYS_DIR/bin/netd"
 
+# 4.7b Patch /system/lib64/libiAwareVipSched.so: silence 83x/sec /proc/vip/ioctl open+log spam in system_server on Linux 4.14
+if [ -f "$SYS_DIR/lib64/libiAwareVipSched.so" ]; then
+  python3 - "$SYS_DIR/lib64/libiAwareVipSched.so" <<'PY'
+import pathlib, struct, sys
+p = pathlib.Path(sys.argv[1])
+buf = bytearray(p.read_bytes())
+# SendVipCommandByIoctl @ 0x4018: stp x29, x30, [sp, #-32]! (0xa9be7bfd) -> ret (0xd65f03c0)
+assert struct.unpack_from("<I", buf, 0x4018)[0] == 0xa9be7bfd, "Unexpected insn at libiAwareVipSched.so:0x4018"
+struct.pack_into("<I", buf, 0x4018, 0xd65f03c0)
+# GetInstance @ 0x40e8: tbz w8, #31, 0x4180 (0x36f804c8) -> b 0x4180 (0x14000026)
+assert struct.unpack_from("<I", buf, 0x40e8)[0] == 0x36f804c8, "Unexpected insn at libiAwareVipSched.so:0x40e8"
+struct.pack_into("<I", buf, 0x40e8, 0x14000026)
+p.write_bytes(buf)
+print("  [PASS] Patched /system/lib64/libiAwareVipSched.so (silenced 83x/sec /proc/vip/ioctl loop in system_server)")
+PY
+  chmod 0644 "$SYS_DIR/lib64/libiAwareVipSched.so"
+fi
+
 # 4.8 Patch /system/framework/services.jar: return null from nonexistent vendor.honor.hardware.* HIDL getService()
 # Prevents uncaught NoSuchElementException in ActualPreloadAppManager / FilteredPreloadAppManager & other Honor vendor HAL callers on OPPO /vendor
 echo "=== Patching /system/framework/services.jar (safe null return for missing vendor.honor.hardware.* HIDL HALs) ==="
@@ -922,6 +1010,7 @@ sys_overrides = {
     "ro.sf.blurs_are_expensive": "1",
     "debug.sf.latch_unsignaled": "1",
     "debug.sf.disable_backpressure": "1",
+    "persist.sys.usingtheme": "false",
     "ro.config.cpu_info_display": "高通骁龙 665 (SM6125)",
     "ro.config.marketing_name": "OPPO A11x (MagicOS 11)",
     "msc.aod.aod_support_feature": "0",

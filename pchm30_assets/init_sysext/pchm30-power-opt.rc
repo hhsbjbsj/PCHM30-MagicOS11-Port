@@ -1,13 +1,23 @@
-# PCHM30 MagicOS 11 lossless performance & power optimization (native, no KSU module needed):
-# 1. Disable Perfetto traced / Honor telemetry (dubaid, hiview) / incompatible QCC vendor HAL polling & hung_task_panic
-# 2. Lock native 60Hz LCD & disable OLED AOD / optical FP high-rate boost
-# 3. Enable USAP pool for faster app cold launch
-# 4. Tune SM6125 CPU idle floor to 300MHz, responsive schedutil ramp-down, and balanced 8GB RAM ZRAM swappiness
+# PCHM30 MagicOS 11 lossless performance, icon theme & power optimization (native, no KSU module needed):
+# 1. Seed default MagicOS 11 squircle icon pack (/data/themes/0/icons) once when no theme is active
+# 2. Disable Perfetto traced / Honor telemetry (dubaid, hiview) / incompatible QCC vendor HAL polling & hung_task_panic
+# 3. Lock native 60Hz LCD & disable OLED AOD / optical FP high-rate boost
+# 4. Enable USAP pool for faster app cold launch
+# 5. Unlock Qualcomm msm_performance cpu_min_freq clamp AFTER qcom-post-boot so SM6125 idles at 300MHz (big & little)
 on post-fs-data
     setprop sys.usap.enable true
     setprop msc.aod.aod_support_feature 0
     setprop persist.sys.fingerprint.hardwareType 0
     setprop persist.sys.hyperhold.swapout.enable 0
+    mkdir /data/themes 0775 system media_rw
+    mkdir /data/themes/0 0775 system media_rw
+
+on post-fs-data && property:persist.sys.usingtheme=false
+    copy /system/themes/default_icons /data/themes/0/icons
+    chown system media_rw /data/themes/0/icons
+    chmod 0664 /data/themes/0/icons
+    restorecon /data/themes/0/icons
+    setprop persist.sys.usingtheme true
 
 on boot
     chmod 0666 /dev/ion
@@ -19,7 +29,8 @@ on boot
     stop hiview
     stop qccvndhalservice
 
-on property:vendor.post_boot.parsed=1
+on property:init.svc.qcom-post-boot=stopped
+    write /sys/module/msm_performance/parameters/cpu_min_freq "0:300000 4:300000"
     write /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq 300000
     write /sys/devices/system/cpu/cpu4/cpufreq/scaling_min_freq 300000
     write /sys/devices/system/cpu/cpu0/cpufreq/schedutil/up_rate_limit_us 500
@@ -37,6 +48,7 @@ on property:sys.boot_completed=1
     stop dubaid
     stop hiview
     stop qccvndhalservice
+    write /sys/module/msm_performance/parameters/cpu_min_freq "0:300000 4:300000"
     write /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq 300000
     write /sys/devices/system/cpu/cpu4/cpufreq/scaling_min_freq 300000
     write /sys/devices/system/cpu/cpu0/cpufreq/schedutil/up_rate_limit_us 500
